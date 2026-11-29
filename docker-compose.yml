@@ -1,0 +1,169 @@
+name: saas-bigdata
+
+# Une seule image (construite par spark-master) réutilisée par les workers et Jupyter :
+# même version de Spark et de Python partout. Construire d'abord :  docker compose build
+x-spark-image: &spark-image
+  image: saas-bigdata/spark:3.5.10
+
+x-spark-worker: &spark-worker
+  <<: *spark-image
+  depends_on:
+    - spark-master
+  environment:
+    SPARK_WORKER_CORES: "2"
+    SPARK_WORKER_MEMORY: "2g"
+  restart: unless-stopped
+
+services:
+  # ───────────── Kafka (mode KRaft, sans ZooKeeper) ─────────────
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: kafka
+    ports:
+      - "29092:29092"          # accès depuis la machine hôte (producer.py local)
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    restart: unless-stopped
+
+  # Job one-shot : crée le topic `orders` (3 partitions) puis s'arrête
+  kafka-init:
+    image: apache/kafka:3.8.1
+    container_name: kafka-init
+    depends_on:
+      - kafka
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 30); do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list >/dev/null 2>&1 && break
+          echo "Kafka pas encore prêt ($$i/30)..."; sleep 2
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+          --create --if-not-exists --topic orders --partitions 3 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic orders
+    restart: "no"
+
+  # ───────────── MinIO (stockage objet S3) ─────────────
+  minio:
+    image: pgsty/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"            # API S3
+      - "9001:9001"            # console web
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+  # Job one-shot : crée le bucket `lake` puis s'arrête
+  minio-init:
+    image: pgsty/mc:latest
+    container_name: minio-init
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 30); do
+          mc alias set local http://minio:9000 minioadmin minioadmin123 >/dev/null 2>&1 && break
+          echo "MinIO pas encore prêt ($$i/30)..."; sleep 2
+        done
+        mc mb --ignore-existing local/lake
+        mc ls local
+    restart: "no"
+
+  # Outil mc à la demande :  docker compose run --rm mc -c "mc ls --recursive local/lake/"
+  mc:
+    image: pgsty/mc:latest
+    profiles: ["tools"]
+    entrypoint: ["/bin/sh"]
+    environment:
+      MC_HOST_local: http://minioadmin:minioadmin123@minio:9000
+    volumes:
+      - ./data:/data
+
+  # ───────────── Spark standalone : 1 Master + 2 Workers ─────────────
+  spark-master:
+    <<: *spark-image
+    build:
+      context: .
+      args:
+        SPARK_VERSION: "3.5.10"
+    container_name: spark-master
+    hostname: spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+      --host spark-master --port 7077 --webui-port 8080
+    ports:
+      - "8080:8080"            # Spark Master UI
+      - "7077:7077"
+    restart: unless-stopped
+
+  spark-worker-1:
+    <<: *spark-worker
+    container_name: spark-worker-1
+    hostname: spark-worker-1
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077 --webui-port 8081
+    ports:
+      - "8081:8081"
+
+  spark-worker-2:
+    <<: *spark-worker
+    container_name: spark-worker-2
+    hostname: spark-worker-2
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077 --webui-port 8081
+    ports:
+      - "8082:8081"
+
+  # ───────────── Jupyter = driver PySpark ─────────────
+  jupyter:
+    <<: *spark-image
+    container_name: jupyter
+    hostname: jupyter
+    depends_on:
+      - spark-master
+      - kafka
+      - minio
+    command: >
+      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
+      --ServerApp.token='' --ServerApp.password=''
+    environment:
+      SPARK_MASTER: spark://spark-master:7077
+      SPARK_DRIVER_HOST: jupyter
+      LAKE_URI: s3a://lake
+      RESULTS_DIR: /workspace/results
+      KAFKA_BOOTSTRAP: kafka:9092
+    ports:
+      - "8888:8888"            # JupyterLab
+      - "4040:4040"            # Spark UI de l'application (DAG, stages, SQL)
+    volumes:
+      - .:/workspace
+    restart: unless-stopped
+
+volumes:
+  kafka-data:
+  minio-data:
+
+networks:
+  default:
+    name: bigdata-net
