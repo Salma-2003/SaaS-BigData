@@ -1,3 +1,4 @@
+HEAD
 # Plateforme Big Data pour un SaaS multi-tenant — Jalon 1 (Parties 1 à 3)
 
 Chaîne : `producer.py` → Kafka (topic `orders`) → Spark → MinIO (Bronze / Silver / Gold).
@@ -61,3 +62,6 @@ docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 -
 | `pull access denied for minio/minio` | MinIO a retiré ses images de Docker Hub : utiliser `pgsty/minio` et `pgsty/mc` (déjà configurés ici) |
 | `NoSuchBucket` / 403 | `docker compose logs minio-init` ; relancer `docker compose up -d minio-init` |
 | UI 4040 occupée (app précédente encore active) | Redémarrer le noyau Jupyter (Kernel > Restart) pour libérer le port |
+=======
+# SaaS-BigData
+ 1c89ad57ac509ae6d7f954341c3f7c27326b37fa
